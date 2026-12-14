@@ -96,10 +96,12 @@ namespace g1
 
 		// Accesses outside ROM/RAM and the internal peripherals, by address.
 		const std::map<uint32_t, UnknownAccess>& unknownAccesses() const { return m_unknown; }
+		// Word accesses at odd addresses (an address error on a real 68331; passed through here), by address.
+		const std::map<uint32_t, UnknownAccess>& misalignedAccesses() const { return m_misaligned; }
 		uint32_t romWrites() const { return m_romWrites; }
 
 		// Trace of the accesses to the HI08 ports ($200000-$20003F), in order.
-		struct HostAccess { uint32_t addr; uint32_t value; uint32_t pc; bool write; uint8_t size; };
+		struct HostAccess { uint32_t addr; uint32_t value; uint32_t pc; bool write; uint8_t size; uint64_t cycle = 0; };
 		std::vector<HostAccess>& hostTrace() { return m_hostTrace; }
 
 		// Puts the ROM's factory OS in the flash, as an update would.
@@ -159,6 +161,10 @@ namespace g1
 		// four edges of the quadrature pair, handed out one by one as the
 		// OS reads the panel.
 		void turnDial(const int32_t _detents) { m_dialEdges.fetch_add(_detents * 4); }
+		// What the RAM holds at power-on, set by the bench before the boot (G1_RAMNOISE, G1_RAMLOAD): not a bus
+		// cycle of the CPU's, so no chip select is asked for it (G1_HANGCHECK) and it does not count as written
+		// since power-on (G1_UNINIT).
+		void pokeRam(const uint32_t _addr, const uint8_t _val) { if(_addr >= g_ramAddress && _addr < g_memSize) m_mem[_addr] = _val; }
 
 	private:
 		bool isInternalPeripheral(uint32_t _addr) const { return (_addr & 0xfff000) == 0xfff000; }
@@ -179,6 +185,95 @@ namespace g1
 		std::vector<uint8_t> m_mem;		// ROM + RAM in one block
 		Flash m_flash;					// $300000
 		std::map<uint32_t, UnknownAccess> m_unknown;
+		std::map<uint32_t, UnknownAccess> m_misaligned;
+	public:
+		// G1_PCCOVER: the CPU cycle at which each instruction in RAM ($100000-$1FFFFF) first ran (0: never).
+		std::vector<uint64_t> m_pcFirst;
+		bool m_spTrack = std::getenv("G1_MINSP") != nullptr;	// G1_MINSP=1: print each new low of the stack pointer (A7) in RAM
+		uint32_t m_minSp = 0xffffffff;
+		uint32_t m_jitter = std::getenv("G1_JITTER") ? static_cast<uint32_t>(std::atoi(std::getenv("G1_JITTER"))) : 0;
+		uint64_t m_jitterState = std::getenv("G1_SEED") ? std::strtoull(std::getenv("G1_SEED"), nullptr, 10) * 2654435761ull + 1 : 1;
+		bool m_hostTouched = false;
+		bool m_wildCheck = std::getenv("G1_WILD") != nullptr;	// G1_WILD=1: report a PC that is odd, outside RAM and ROM, or in the OS's default handler
+		uint32_t m_wildReports = 0;
+		bool m_romReadLog = std::getenv("G1_ROMREADLOG") != nullptr;
+		uint32_t m_romReadReports = 0;
+		// G1_UNINIT=lo-hi (hex PCs): report a RAM read, by code in that range, of a byte nothing has written since
+		// power-on (what a quick restart leaves from the session before). G1_UNINIT_MS=from-to: the same for any PC
+		// in that window of the boot. Each address once.
+		std::vector<uint8_t> m_written = std::vector<uint8_t>((std::getenv("G1_UNINIT") || std::getenv("G1_UNINIT_MS") || std::getenv("G1_STALE")) ? 0x100000 : 0);
+		uint32_t m_uninitLo = 0, m_uninitHi = 0;
+		double m_uninitFrom = -1, m_uninitTo = -1;
+		std::vector<uint8_t> m_uninitSeen = std::vector<uint8_t>(m_written.size());
+		void markWritten(uint32_t _addr, uint32_t _n)
+		{
+			if(m_written.empty() || _addr < 0x100000 || _addr + _n > 0x200000)
+				return;
+			for(uint32_t i = 0; i < _n; ++i)
+			{
+				const uint32_t o = _addr - 0x100000 + i;
+				m_written[o] = 1;
+				if(!m_stale.empty()) { m_stale[o] = 0; m_lastWriter[o] = getPC(); m_lastWrite[o] = m_ucCycles; }
+			}
+		}
+		// G1_STALE=from-to (ms): a read of a stack byte that was freed (the stack pointer went back up past it)
+		// and not written since: an uninitialised local, or a struct copied with holes. Each (reader, writer)
+		// pair once, with who wrote the byte last and when.
+		std::vector<uint8_t> m_stale = std::vector<uint8_t>(std::getenv("G1_STALE") ? 0x100000 : 0);
+		std::vector<uint32_t> m_lastWriter = std::vector<uint32_t>(m_stale.size());
+		std::vector<uint64_t> m_lastWrite = std::vector<uint64_t>(m_stale.size());
+		uint32_t m_prevSp = 0;
+		// G1_SPWORD=pc:offset (hex): when the PC is there, the word at that offset from the stack pointer (an argument)
+		uint32_t m_spWordPc = 0, m_spWordOff = 0, m_spWordReports = 0;
+		bool m_spWordOn = std::getenv("G1_SPWORD") && std::sscanf(std::getenv("G1_SPWORD"), "%x:%x", &m_spWordPc, &m_spWordOff) == 2;
+		double m_staleFrom = 0, m_staleTo = 1e18;
+		std::map<uint64_t, uint32_t> m_staleSeen;
+		void checkUninit(uint32_t _addr, uint32_t _n);
+	private:
+	public:
+		std::map<uint32_t, UnknownAccess> m_hole;
+		bool m_ledBufLog = std::getenv("G1_LEDBUFLOG") != nullptr;	// every write to the LED buffer's rows 0-2	// accesses between the ROM and the RAM ($80000-$FFFFF)
+	private:
+		// G1_HANGCHECK=1 (local): the 68331's chip selects as the code programs them (CSPAR0/1, CSBARn, CSORn at
+		// $FFFA44-$FFFA77, kept here with their reset values), decoded into what each 2 KB block answers. An
+		// access no chip select answers never ends on a real G1 (the boot ROM turns the bus monitor off): the
+		// run ends with a HANG line and exit code 3. Also a word at an odd address (an address error) and the
+		// CPU spinning in `bra *` with the interrupts masked (the OS's default handler for any exception).
+		bool m_hangCheck = std::getenv("G1_HANGCHECK") != nullptr;
+		bool m_hangUpdate = std::getenv("G1_UPDATE_SYX") != nullptr;	// the update utility ends in a loop of its own
+		std::array<uint16_t, 26> m_csReg{};	// CSPAR0, CSPAR1, CSBARBT, CSORBT, CSBAR0, CSOR0 ... CSBAR10, CSOR10
+		std::array<uint8_t, 8192> m_csMap{};	// per 2 KB block: 1 read even byte, 2 read odd byte, 4 read word, 8/16/32 the same written
+		bool m_csDirty = true;
+		void csInit();
+		void csWrite(uint32_t _addr, uint32_t _val, bool _word);
+		void csRebuild();
+		[[noreturn]] void hang(const char* _why, uint32_t _addr, const char* _what);
+		void busCheck(const uint32_t _addr, const uint32_t _size, const bool _write)
+		{
+			if(_addr >= 0xfff000)
+				return;	// the 68331's own modules
+			if(m_csDirty)
+				csRebuild();
+			if(_size == 2 && (_addr & 1))
+				hang("a word at an odd address: an address error, which the OS's default handler stops on", _addr, _write ? "write" : "read");
+			const uint8_t bit = static_cast<uint8_t>((_size == 2 ? 4 : (_addr & 1) ? 2 : 1) << (_write ? 3 : 0));
+			if(!(m_csMap[_addr >> 11] & bit))
+				hang("no chip select answers", _addr, _write ? (_size == 2 ? "write16" : "write8") : (_size == 2 ? "read16" : "read8"));
+		}
+		void logHole(uint32_t _addr, bool _write)
+		{
+			auto& a = m_hole[_addr];
+			if(!a.reads && !a.writes)
+				a.firstPc = getPC();
+			(_write ? a.writes : a.reads)++;
+		}
+		void logMisaligned(uint32_t _addr, bool _write)
+		{
+			auto& a = m_misaligned[_addr];
+			if(!a.reads && !a.writes)
+				a.firstPc = getPC();
+			(_write ? a.writes : a.reads)++;
+		}
 		std::vector<HostAccess> m_hostTrace;
 		std::array<mc68k::Hdi08, g_hostPorts> m_hostPorts;
 		const uint32_t m_dspCount;

@@ -38,8 +38,12 @@ namespace g1
 	Microcontroller::Microcontroller(const std::vector<uint8_t>& _rom, const uint32_t _dspCount) : m_mem(g_memSize, 0), m_dspCount(_dspCount > g_regularDsps ? g_expandedDsps : g_regularDsps), m_sci(getQSM(), static_cast<float>(g_sciRate))
 	{
 		std::copy_n(_rom.begin(), std::min<size_t>(_rom.size(), g_romSize), m_mem.begin());
+		m_flash.setClock(&m_ucCycles, g_ucClock);
 		for(uint32_t i = 0; i < m_dspCount; ++i)
+		{
 			m_dsps[i] = std::make_unique<Dsp>(m_hostPorts[i], i);
+			m_dsps[i]->setHostPcProvider([this] { return getPC(); });
+		}
 		// Audio chain through the ESSIs: DSP0 -> DSP1 -> ... -> the last -> codec. Each DSP copies what
 		// it receives into its output buffer (DMA0) and adds its voices; the last applies the volume.
 		for(uint32_t i = 0; i + 1 < m_dspCount; ++i)
@@ -51,7 +55,18 @@ namespace g1
 
 		// DUART bus: port E carries /CS, /RD, /WR and the register address.
 		getPortE().setWriteTXCallback([this](const mc68k::Port& _port) { onPortE(_port.read()); });
+		csInit();
 		reset();	// reads the stack and the PC from the vectors at $0 and $4
+		if(const char* rp = std::getenv("G1_REGPOISON"))
+		{
+			// G1_REGPOISON=hex (local): D0-D7 and A0-A6 start with this value and not with 0. A real 68331's
+			// registers are not cleared by a reset: what code leaves untouched is what the power-on left.
+			const auto v = static_cast<unsigned int>(std::strtoul(rp, nullptr, 16));
+			for(int i = 0; i < 8; ++i)
+				m68k_set_reg(getCpuState(), static_cast<m68k_register_t>(M68K_REG_D0 + i), v);
+			for(int i = 0; i < 7; ++i)
+				m68k_set_reg(getCpuState(), static_cast<m68k_register_t>(M68K_REG_A0 + i), v);
+		}
 
 		if(const char* t = std::getenv("G1_THREADS"))
 			m_threaded = std::atoi(t) != 0;
@@ -151,13 +166,80 @@ namespace g1
 
 	uint16_t Microcontroller::readImm16(const uint32_t _addr)
 	{
+		if(m_hangCheck)
+			busCheck(_addr & 0xffffff, 2, false);
 		return mc68k::memoryOps::readU16(m_mem.data(), _addr & (g_memSize - 1));
 	}
 
 	uint32_t Microcontroller::exec()
 	{
-		const auto cycles = Mc68k::exec();
+		if(!m_pcFirst.empty())
+		{
+			const auto pc = getPC();
+			if(pc >= 0x100000 && pc < 0x200000 && !m_pcFirst[(pc - 0x100000) >> 1])
+				m_pcFirst[(pc - 0x100000) >> 1] = m_ucCycles + 1;
+		}
+		auto cycles = Mc68k::exec();
+		if(m_jitter && m_hostTouched)
+		{
+			// G1_JITTER: the access to a DSP's host port just made waits 0..N-1 more cycles, the timers
+			// counting on: a real G1's DSPs run on their own clock, so where their replies fall against
+			// the 68k's tick and timers differs from one start to the next. Seeded by G1_SEED.
+			m_hostTouched = false;
+			m_jitterState = m_jitterState * 6364136223846793005ull + 1442695040888963407ull;
+			const auto extra = static_cast<uint32_t>((m_jitterState >> 33) % m_jitter);
+			if(extra)
+			{
+				m_gpt.exec(extra);
+				m_sim.exec(extra);
+				m_qsm.exec(extra);
+				m_cycles += extra;
+				cycles += extra;
+			}
+		}
 		m_ucCycles += cycles;
+		if(m_wildCheck)
+		{
+			const auto pc = getPC();
+			const bool wild = (pc & 1) || pc == 0x10988c || (pc >= 0x200000 && pc < 0xfff000) || (pc >= 0x80000 && pc < 0x100000);
+			if(wild && m_wildReports < 20)
+			{
+				++m_wildReports;
+				std::printf("WILD %.3f pc %06x sr %04x sp %06x\n", static_cast<double>(m_ucCycles) * 1000.0 / g_ucClock, pc, static_cast<unsigned>(getSR()), getAReg(7));
+			}
+		}
+		if(m_hangCheck && !m_hangUpdate && (getSR() & 0x0700) == 0x0700)
+		{
+			const auto pc = getPC();
+			if(pc < g_memSize - 1 && !(pc & 1) && mc68k::memoryOps::readU16(m_mem.data(), pc) == 0x60fe)
+				hang("the CPU spins in `bra *` with the interrupts masked: the OS's default handler, an exception nobody expected", pc, "at");
+		}
+		if(m_spWordOn && getPC() == m_spWordPc && m_spWordReports < 4000)
+		{
+			++m_spWordReports;
+			const auto sp = getAReg(7);
+			const auto w = mc68k::memoryOps::readU16(m_mem.data(), (sp + m_spWordOff) & 0x1ffffe);
+			std::printf("SPWORD %.3f pc %06x sp %06x word %04x d0 %08x d2 %08x d5 %08x%s\n", static_cast<double>(m_ucCycles) * 1000.0 / g_ucClock, getPC(), sp, w,
+				getDReg(0), getDReg(2), getDReg(5), (w & 0xff00) ? "  <-- HIGH BYTE SET" : "");
+		}
+		if(!m_stale.empty())
+		{
+			// the bytes the stack pointer just went back up past are free: what is read there before a write is stale
+			const auto sp = getAReg(7);
+			if(m_prevSp >= 0x100000 && sp > m_prevSp && sp - m_prevSp <= 0x1000 && sp <= 0x200000)
+				for(uint32_t a = m_prevSp; a < sp; ++a)
+					m_stale[a - 0x100000] = 1;
+			m_prevSp = sp;
+		}
+		if(m_spTrack)
+		{
+			const auto sp = getAReg(7);
+			if(sp >= 0x100000 && sp < 0x200000 && sp + 8 <= m_minSp)
+			{
+				m_minSp = sp;
+				std::printf("MINSP %.3f sp %06x pc %06x sr %04x\n", static_cast<double>(m_ucCycles) * 1000.0 / g_ucClock, sp, getPC(), static_cast<unsigned>(getSR()));
+			}
+		}
 		for(auto& port : m_hostPorts)
 			port.exec(cycles);
 		if((m_ucCycles & 0x3ff) < cycles)	// every ~1000 CPU cycles
@@ -391,8 +473,8 @@ namespace g1
 
 	void Microcontroller::traceHost(const uint32_t _addr, const bool _write, const uint32_t _value)
 	{
-		if(m_hostTrace.size() < 200000)
-			m_hostTrace.push_back({_addr, _value, getPC(), _write, 0});
+		if(m_hostTrace.size() < 2000000)
+			m_hostTrace.push_back({_addr, _value, getPC(), _write, 0, m_ucCycles});
 	}
 
 	void Microcontroller::logUnknown(const uint32_t _addr, const bool _write, const uint32_t _value)
@@ -404,11 +486,145 @@ namespace g1
 		a.lastValue = _value;
 	}
 
+	void Microcontroller::csInit()
+	{
+		// reset values: every pin a chip select, CSBOOT 8 bits wide (bit 1 of CSPAR0 is always 1), 1 MB from 0,
+		// read and written, both bytes; the others off until they are programmed
+		m_csReg.fill(0);
+		m_csReg[0] = 0x3ffe;
+		m_csReg[1] = 0x03ff;
+		m_csReg[2] = 0x0007;
+		m_csReg[3] = 0x7b70;
+		m_csDirty = true;
+	}
+
+	void Microcontroller::csWrite(const uint32_t _addr, const uint32_t _val, const bool _word)
+	{
+		const uint32_t i = (_addr - 0xfffa44) >> 1;
+		if(_word)
+			m_csReg[i] = static_cast<uint16_t>(_val);
+		else if(_addr & 1)
+			m_csReg[i] = static_cast<uint16_t>((m_csReg[i] & 0xff00) | (_val & 0xff));
+		else
+			m_csReg[i] = static_cast<uint16_t>((m_csReg[i] & 0x00ff) | ((_val & 0xff) << 8));
+		m_csDirty = true;
+	}
+
+	void Microcontroller::csRebuild()
+	{
+		static const uint32_t blockSize[8] = {0x800, 0x2000, 0x4000, 0x10000, 0x20000, 0x40000, 0x80000, 0x100000};
+		m_csDirty = false;
+		m_csMap.fill(0);
+		for(uint32_t cs = 0; cs < 12; ++cs)	// 0 = CSBOOT, 1..11 = CS0..CS10
+		{
+			// pin assignment: 2 bits each, CSBOOT and CS0-CS5 in CSPAR0, CS6-CS10 in CSPAR1
+			uint32_t pin = cs < 7 ? (m_csReg[0] >> (2 * cs)) & 3 : (m_csReg[1] >> (2 * (cs - 7))) & 3;
+			if(cs == 0)
+				pin |= 2;
+			if(pin < 2)
+				continue;	// a port pin or the alternate function, not a chip select
+			const uint32_t bar = m_csReg[2 + 2 * cs], opt = m_csReg[3 + 2 * cs];
+			const uint32_t byte = (opt >> 13) & 3, rw = (opt >> 11) & 3, space = (opt >> 4) & 3;
+			if(!byte || !rw || space < 2)
+				continue;	// off, or for CPU space or user space only
+			const uint32_t size = blockSize[bar & 7];
+			const uint32_t base = ((bar >> 3) << 11) & ~(size - 1) & 0xffffff;
+			// a 16-bit port's chip select answers for its byte lanes only; a word touches both
+			uint8_t lanes = 4 | 1 | 2;
+			if(pin == 3 && byte == 2) lanes = 4 | 1;	// the upper byte: even addresses
+			if(pin == 3 && byte == 1) lanes = 4 | 2;	// the lower byte: odd addresses
+			const uint8_t bits = static_cast<uint8_t>(((rw & 1) ? lanes : 0) | ((rw & 2) ? lanes << 3 : 0));
+			for(uint32_t a = base; a < base + size && a < 0x1000000; a += 0x800)
+				m_csMap[a >> 11] |= bits;
+		}
+	}
+
+	void Microcontroller::hang(const char* _why, const uint32_t _addr, const char* _what)
+	{
+		std::printf("HANG %.3f %s %06x pc %06x sr %04x: %s; a real G1 stops here\n", static_cast<double>(m_ucCycles) * 1000.0 / g_ucClock, _what, _addr,
+			getPC(), static_cast<unsigned>(getSR()), _why);
+		{
+			static const char* names[12] = {"BOOT", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"};
+			std::printf("  CSPAR0 %04x CSPAR1 %04x;", m_csReg[0], m_csReg[1]);
+			for(uint32_t cs = 0; cs < 12; ++cs)
+				std::printf(" CS%s %04x/%04x", names[cs], m_csReg[2 + 2 * cs], m_csReg[3 + 2 * cs]);
+			std::printf("\n");
+		}
+		std::fflush(stdout);
+		std::_Exit(3);
+	}
+
+	void Microcontroller::checkUninit(const uint32_t _addr, const uint32_t _n)
+	{
+		if(_addr < 0x100000 || _addr + _n > 0x200000)
+			return;
+		static bool parsed = false;
+		if(!parsed)
+		{
+			parsed = true;
+			if(const char* r = std::getenv("G1_UNINIT")) std::sscanf(r, "%x-%x", &m_uninitLo, &m_uninitHi);
+			if(const char* r = std::getenv("G1_UNINIT_MS")) std::sscanf(r, "%lf-%lf", &m_uninitFrom, &m_uninitTo);
+		}
+		const uint32_t pc = getPC();
+		const double ms = static_cast<double>(m_ucCycles) * 1000.0 / g_ucClock;
+		if(!m_stale.empty())
+		{
+			static bool sparsed = false;
+			if(!sparsed) { sparsed = true; std::sscanf(std::getenv("G1_STALE"), "%lf-%lf", &m_staleFrom, &m_staleTo); }
+			if(ms >= m_staleFrom && ms < m_staleTo)
+				for(uint32_t i = 0; i < _n; ++i)
+				{
+					const uint32_t o = _addr - 0x100000 + i;
+					if(!m_stale[o])
+						continue;
+					const uint64_t key = (static_cast<uint64_t>(pc) << 32) | m_lastWriter[o];
+					if(m_staleSeen[key]++ == 0)
+						std::printf("STALE %.3f read %06x = %02x pc %06x; written by pc %06x at %.3f, sp %06x\n", ms, _addr + i, m_mem[_addr + i], pc,
+							m_lastWriter[o], static_cast<double>(m_lastWrite[o]) * 1000.0 / g_ucClock, getAReg(7));
+				}
+		}
+		static double nextCount = 0;
+		if(ms >= nextCount)
+		{
+			// every 500 ms: how much of the RAM has been written since power-on, in 64 KB blocks
+			nextCount = ms + 500;
+			std::string b;
+			for(uint32_t blk = 0; blk < 16; ++blk)
+			{
+				uint32_t n = 0;
+				for(uint32_t i = 0; i < 0x10000; ++i) n += m_written[blk * 0x10000 + i];
+				char t[8]; std::snprintf(t, sizeof(t), " %3u", n * 100 / 0x10000); b += t;
+			}
+			std::printf("WRITTEN %.0f ms, %% of each 64 KB from $100000:%s\n", ms, b.c_str());
+		}
+		const bool byPc = pc >= m_uninitLo && pc < m_uninitHi;
+		const bool byMs = ms >= m_uninitFrom && ms < m_uninitTo;
+		if(!byPc && !byMs)
+			return;
+		for(uint32_t i = 0; i < _n; ++i)
+		{
+			const uint32_t o = _addr - 0x100000 + i;
+			if(m_written[o] || m_uninitSeen[o])
+				continue;
+			m_uninitSeen[o] = 1;
+			std::printf("UNINIT %.3f read %06x = %02x pc %06x%s\n", ms, _addr + i, m_mem[_addr + i], pc, byPc ? " (range)" : "");
+		}
+	}
+
 	uint16_t Microcontroller::read16(const uint32_t _addr)
 	{
 		const auto addr = _addr & 0xffffff;	// the 68331 has 24 address lines
+		if(m_hangCheck)
+			busCheck(addr, 2, false);
+		if(addr & 1)
+			logMisaligned(addr, false);
+		if(addr >= g_romSize && addr < 0x100000)
+			logHole(addr, false);	// no chip there on a real G1: a bus error or a hang
 		if(addr < g_memSize)
+		{
+			if(!m_written.empty()) checkUninit(addr, 2);
 			return mc68k::memoryOps::readU16(m_mem.data(), addr);
+		}
 		if(isInternalPeripheral(addr))
 		{
 			if(addr == 0xfffc0e) ++m_sciDataReads;
@@ -417,6 +633,7 @@ namespace g1
 		if(isHostPort(addr))
 		{
 			traceHost(addr, false, 0);
+			m_hostTouched = true;
 			catchUpDsp((addr - g_dspAddress) >> 3);
 			return hostPort(addr).read16(hostReg(addr));
 		}
@@ -431,8 +648,21 @@ namespace g1
 	uint8_t Microcontroller::read8(const uint32_t _addr)
 	{
 		const auto addr = _addr & 0xffffff;
+		if(m_hangCheck)
+			busCheck(addr, 1, false);
+		if(m_romReadLog && addr < g_romSize && m_ucCycles > g_ucClock && m_romReadReports < 40)
+		{
+			// G1_ROMREADLOG=1: a byte read of the boot ROM once the OS runs (after 1 s), with its PC
+			++m_romReadReports;
+			std::printf("ROMREAD %.3f addr %06x pc %06x\n", static_cast<double>(m_ucCycles) * 1000.0 / g_ucClock, addr, getPC());
+		}
+		if(addr >= g_romSize && addr < 0x100000)
+			logHole(addr, false);	// no chip there on a real G1: a bus error or a hang
 		if(addr < g_memSize)
+		{
+			if(!m_written.empty()) checkUninit(addr, 1);
 			return m_mem[addr];
+		}
 		if(isInternalPeripheral(addr))
 		{
 			if(addr == 0xfffc0e || addr == 0xfffc0f) ++m_sciDataReads;
@@ -441,6 +671,7 @@ namespace g1
 		if(isHostPort(addr))
 		{
 			traceHost(addr, false, 0);
+			m_hostTouched = true;
 			catchUpDsp((addr - g_dspAddress) >> 3);
 			return hostPort(addr).read8(hostReg(addr));
 		}
@@ -464,14 +695,25 @@ namespace g1
 	void Microcontroller::write16(const uint32_t _addr, const uint16_t _val)
 	{
 		const auto addr = _addr & 0xffffff;
+		if(m_hangCheck)
+		{
+			if(addr >= 0xfffa44 && addr < 0xfffa78)
+				csWrite(addr, _val, true);
+			busCheck(addr, 2, true);
+		}
+		if(addr & 1)
+			logMisaligned(addr, true);
 		if(addr < g_romSize)
 		{
 			++m_romWrites;
 			logUnknown(addr, true, _val);
 			return;
 		}
+		if(addr >= g_romSize && addr < 0x100000)
+			logHole(addr, true);
 		if(addr < g_memSize)
 		{
+			markWritten(addr, 2);
 			mc68k::memoryOps::writeU16(m_mem.data(), addr, _val);
 			return;
 		}
@@ -489,6 +731,7 @@ namespace g1
 		if(isHostPort(addr))
 		{
 			traceHost(addr, true, _val);
+			m_hostTouched = true;
 			catchUpDsp((addr - g_dspAddress) >> 3);
 			hostPort(addr).write16(hostReg(addr), _val);
 			return;
@@ -558,14 +801,25 @@ namespace g1
 	void Microcontroller::write8(const uint32_t _addr, const uint8_t _val)
 	{
 		const auto addr = _addr & 0xffffff;
+		if(m_hangCheck)
+		{
+			if(addr >= 0xfffa44 && addr < 0xfffa78)
+				csWrite(addr, _val, false);
+			busCheck(addr, 1, true);
+		}
 		if(addr < g_romSize)
 		{
 			++m_romWrites;
 			logUnknown(addr, true, _val);
 			return;
 		}
+		if(addr >= g_romSize && addr < 0x100000)
+			logHole(addr, true);
+		if(m_ledBufLog && addr >= 0x15ec32 && addr <= 0x15ec34)
+			std::printf("LEDBUF %.3f %06x %02x\n", static_cast<double>(m_ucCycles) * 1000.0 / g_ucClock, addr, _val);
 		if(addr < g_memSize)
 		{
+			markWritten(addr, 1);
 			m_mem[addr] = _val;
 			return;
 		}
@@ -581,6 +835,7 @@ namespace g1
 		if(isHostPort(addr))
 		{
 			traceHost(addr, true, _val);
+			m_hostTouched = true;
 			catchUpDsp((addr - g_dspAddress) >> 3);
 			hostPort(addr).write8(hostReg(addr), _val);
 			return;

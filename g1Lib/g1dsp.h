@@ -58,6 +58,27 @@ namespace g1
 		uint32_t lastVector() const { return m_lastVector; }
 		std::map<uint32_t, uint64_t>& pcWatch() { return m_pcWatch; }
 		uint64_t hostCommands() const { return m_hostCommands; }
+		// G1_HOSTRACE (local): host commands written while the one before was still waiting. The HI08
+		// holds one (HC in CVR) and a host should wait for it to clear; here the DSP is run on until it
+		// has taken the first, on the hardware the second replaces it or is lost. Counted with the
+		// DSP's PC (what it was busy with), the 68k's PC (who wrote) and the DSP cycles it took.
+		struct HostRace { uint64_t count = 0, maxWait = 0, sumWait = 0; std::map<uint32_t, uint64_t> dspPcs, ucPcs; };
+		const HostRace& hostRace() const { return m_hostRace; }
+		// The same for words: one written while HRX still held the one before (the DSP had not taken it),
+		// with how long the DSP then took. The HI08 has TX in front of HRX, so one such word waits there
+		// on the hardware; what matters is whether the next command comes before the DSP has taken it.
+		const HostRace& hostWordRace() const { return m_hostWordRace; }
+		// G1_R1CHECK (local): the OS's sample interrupt saves x, y, a, b and r2-r5 on its own stack
+		// (the handler's first words) and not r1. An audio-rate module that writes r1 therefore hands
+		// the interrupted control-rate code another r1. Counted: sample interrupts, those that came
+		// back with r1 changed, those of them that resume at an instruction that uses r1 (`bra r1`,
+		// or a move through (r1)), and where they resumed. Needs G1_JITBLOCK=1 to mean anything: the
+		// JIT takes interrupts between blocks only, and a block runs up to its branch, so `move x1,r1`
+		// and the `bra r1` after it are never parted otherwise (which is why the bench never showed
+		// what a real 56303 does, 2026-12-13/14).
+		struct R1Check { uint64_t interrupts = 0, changed = 0, atUse = 0; std::map<uint32_t, uint64_t> resumeAtUse; uint32_t firstBadResume = 0; uint64_t firstBadCycle = 0; };
+		const R1Check& r1Check() const { return m_r1; }
+		void setHostPcProvider(std::function<uint32_t()> _f) { m_hostPc = std::move(_f); }
 		uint64_t wordsToHost() const { return m_wordsToHost; }
 		uint64_t execBlocks() const { return m_execBlocks; }
 		uint64_t idleSkips() const { return m_idleSkips; }	// times whole idle-loop iterations were skipped
@@ -161,6 +182,18 @@ namespace g1
 		uint64_t m_deadCycles = 0;			// where runDead has got to
 		uint64_t m_audioFrames = 0;
 		uint64_t m_hostWords = 0, m_hostCommands = 0, m_wordsToHost = 0;
+		HostRace m_hostRace, m_hostWordRace;
+		R1Check m_r1;
+		bool m_r1On = false, m_r1Armed = false, m_r1In = false;
+		// G1_CYCLE_STRETCH=percent (local, a diagnostic only): every instruction costs that much more,
+		// as a stand-in for what a real 56303 spends and this core does not count (its cycle table is
+		// "no interlocks with previous instructions"). It moves where in the control chain the sample
+		// interrupt lands, which is what decides whether the r1 race is hit. Not a model of the chip.
+		uint32_t m_stretchPct = 0, m_stretchAcc = 0;
+		uint32_t m_r1Entry = 0, m_r1Resume = 0;
+		void r1CheckStep();
+		bool m_r1Poison = false;
+		std::function<uint32_t()> m_hostPc;
 		uint64_t m_execBlocks = 0;
 		// The OS's idle loop (skipIdle): the state at its first instruction, the last time round.
 		struct IdleState

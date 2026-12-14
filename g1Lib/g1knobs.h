@@ -62,6 +62,21 @@ namespace g1
 			return ports(0x15bd88) && !ports(0x15bd68) ? 0x20u : 0u;
 		}
 
+		// Where the type table's parameter names are. An OS built by G1-Mods with escape frames has
+		// its type table elsewhere in RAM (256 types, not 128), and leaves the factory place empty:
+		// $1E5000, or $1DB000 below the panel functions' variations (G1-Mods' tools/g1rom.py,
+		// TABLE_AT_TOP and TABLE_BELOW_VARIATIONS). Told by OscA's entry (type 7) being there and not
+		// in the factory place. (Local addition, 2026-12-11.)
+		uint32_t typeTable(const uint32_t _os)
+		{
+			const auto has = [this](const uint32_t _table) { return inRam(read32(_table + 7 * TypeStride)); };
+			if(!has(TypeTable + _os))
+				for(const uint32_t moved : {0x1e5000u + 0x1cu, 0x1db000u + 0x1cu})
+					if(has(moved))
+						return moved;
+			return TypeTable + _os;
+		}
+
 		// Panel knob 0-17.
 		KnobInfo read(uint32_t _knob)
 		{
@@ -113,7 +128,7 @@ namespace g1
 			if(!inRam(mod))
 				return k;
 			k.type = m_mc.read8(mod + ModuleType);
-			const uint32_t names = read32(TypeTable + os + k.type * TypeStride);
+			const uint32_t names = read32(typeTable(os) + k.type * TypeStride);
 			if(!inRam(names))
 				return k;
 			const uint32_t name = names + k.param * NameStride;

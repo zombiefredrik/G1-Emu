@@ -195,6 +195,10 @@ namespace g1
 		m_noLaFix = std::getenv("G1_NO_LA_FIX") != nullptr;
 		m_rxPerWord = std::getenv("G1_ESSI_RX_PER_WORD") != nullptr;
 		m_idleSkip = std::getenv("G1_NO_IDLE_SKIP") == nullptr;	// only to compare against the bug
+		m_r1On = std::getenv("G1_R1CHECK") != nullptr;
+		m_r1Poison = m_r1On && std::string(std::getenv("G1_R1CHECK")) == "poison";
+		if(const char* cs = std::getenv("G1_CYCLE_STRETCH"))
+			m_stretchPct = static_cast<uint32_t>(std::max(0, std::atoi(cs)));
 		if(const char* tr = std::getenv("G1_DSPTRACE"))
 		{
 			unsigned d = 0, pc = 0, arg = 0;
@@ -290,6 +294,8 @@ namespace g1
 			}
 			if(m_traceOn)
 				traceStep();
+			if(m_r1On)
+				r1CheckStep();
 			if(!m_pcWatch.empty())
 			{
 				auto it = m_pcWatch.find(m_dsp.getPC().toWord());
@@ -347,6 +353,15 @@ namespace g1
 			}
 			if(static_cast<dsp56k::TWord>(m_dsp.regs().la.var) != m_lastLa && !m_noLaFix)
 				onLaChanged();
+			if(m_stretchPct)
+			{
+				m_stretchAcc += static_cast<uint32_t>(m_dsp.getCycles() - before) * m_stretchPct;
+				if(m_stretchAcc >= 100)
+				{
+					m_dsp.fastForward(0, static_cast<dsp56k::TWord>(m_stretchAcc / 100));
+					m_stretchAcc %= 100;
+				}
+			}
 			const auto now = m_dsp.getCycles();
 			if(now == before)	// DSP stopped (WAIT/STOP or halted): do not insist
 			{
@@ -425,6 +440,47 @@ namespace g1
 			if(m_memory.get(dsp56k::MemArea_P, g_idlePc + static_cast<dsp56k::TWord>(i)) != loop[i])
 				return false;
 		return true;
+	}
+
+	// G1_R1CHECK: see R1Check. Called before every block. The handler's address is the operand of the
+	// `jsr` in the IRQD vector (the OS patches it at every load); its first words save registers on r6
+	// and leave r1 and the system stack alone, so at its entry SSH is where the interrupted code goes on.
+	void Dsp::r1CheckStep()
+	{
+		const uint32_t pc = m_dsp.getPC().toWord();
+		const uint32_t r1 = static_cast<uint32_t>(m_dsp.regs().r[1].var) & 0xffffff;
+		if(!m_r1In)
+		{
+			const uint32_t entry = m_memory.get(dsp56k::MemArea_P, g_irqdVector + 1) & 0xffffff;
+			// The core runs the vector's jsr and the handler's first instruction in one go, so the first
+			// PC seen here is a word or two in; the first 0x15 words only save registers on r6.
+			if(entry && pc >= entry && pc <= entry + 0x15)
+			{
+				m_r1In = true;
+				m_r1Entry = r1;
+				m_r1Resume = static_cast<uint32_t>(dsp56k::hiword(m_dsp.regs().ss[m_dsp.regs().sp.var & 0xf]).var) & 0xffffff;
+				++m_r1.interrupts;
+			}
+			return;
+		}
+		if(pc != m_r1Resume)
+			return;
+		m_r1In = false;
+		// G1_R1CHECK=poison: every return hands main level a useless r1, as if the audio code had
+		// changed it every sample, so code that keeps a value in r1 fails at once and not by chance.
+		if(m_r1Poison)
+			m_dsp.regs().r[1].var = 0xa5a5a5;
+		if(r1 == m_r1Entry)
+			return;
+		++m_r1.changed;
+		// Where it came back to, for every such return (to be read against the disassembly), and the one
+		// case that needs no reading: it resumes at `bra r1`, so it was taken between `move x1,r1` and it.
+		++m_r1.resumeAtUse[pc];
+		if((m_memory.get(dsp56k::MemArea_P, pc) & 0xffffff) == 0x0d19c0)
+		{
+			++m_r1.atUse;
+			if(!m_r1.firstBadResume) { m_r1.firstBadResume = pc; m_r1.firstBadCycle = m_dsp.getCycles(); }
+		}
 	}
 
 	// G1_DSPTRACE: one entry per JIT block run by this DSP, and the whole ring printed once when the
@@ -766,9 +822,23 @@ namespace g1
 	void Dsp::hostWord(const uint32_t _word)
 	{
 		// HRX holds a single word: if the previous one is still there, let the DSP run.
+		static const bool race = std::getenv("G1_HOSTRACE") != nullptr;
+		const bool full = race && m_booted && hdi08().hasRXData();
+		const auto busyPc = m_dsp.getPC().toWord();
+		const auto from = m_dsp.getCycles();
 		const auto stop = m_dsp.getCycles() + g_waitClamp;
 		while(hdi08().hasRXData() && m_booted && !m_jitDead && m_dsp.getCycles() < stop)
 			runUntil(m_dsp.getCycles() + 64);
+		if(full)
+		{
+			const auto wait = m_dsp.getCycles() - from;
+			++m_hostWordRace.count;
+			m_hostWordRace.sumWait += wait;
+			m_hostWordRace.maxWait = std::max(m_hostWordRace.maxWait, wait);
+			++m_hostWordRace.dspPcs[busyPc];
+			if(m_hostPc)
+				++m_hostWordRace.ucPcs[m_hostPc()];
+		}
 		// If meanwhile the program went back to the boot ROM, the word belongs to it.
 		if(!m_booted)
 		{
@@ -790,9 +860,61 @@ namespace g1
 		// the DSP being inside an interrupt, and a DSP with almost no idle time (nmedit's korg.pch:
 		// its sample routine fills the block) never leaves it for the 200,000 cycles allowed, so the
 		// command was dropped, and the 68k polled the HI08 for an answer that never came.
+		// G1_HOSTRACE=lose: such a command is dropped, as a HI08 that ignores a write to CVR while HC is set
+		// would (whether it does is not known from here): the 68k then waits for an answer that never comes.
+		// G1_HOSTRACE=lose:<lo>-<hi>[,<lo>-<hi>] drops only the commands written from those 68k PCs (hex),
+		// so one routine's commands can be lost while every other routine keeps working.
+		static const char* raceEnv = std::getenv("G1_HOSTRACE");
+		static const bool race = raceEnv != nullptr;
+		static const bool lose = race && !std::strncmp(raceEnv, "lose", 4);
+		static const std::vector<std::pair<uint32_t, uint32_t>> loseRanges = [&]
+		{
+			std::vector<std::pair<uint32_t, uint32_t>> r;
+			if(lose && raceEnv[4] == ':')
+				for(const char* c = raceEnv + 5; *c; )
+				{
+					char* e = nullptr;
+					const auto lo = static_cast<uint32_t>(std::strtoul(c, &e, 16));
+					auto hi = lo;
+					if(e && *e == '-')
+						hi = static_cast<uint32_t>(std::strtoul(e + 1, &e, 16));
+					r.emplace_back(lo, hi);
+					c = (e && *e == ',') ? e + 1 : (e ? e : c + std::strlen(c));
+				}
+			return r;
+		}();
+		const bool pending = race && m_dsp.hasPendingExternalInterrupts();
+		const bool mine = loseRanges.empty() || [&]
+		{
+			const auto pc = m_hostPc ? m_hostPc() : 0;
+			for(const auto& [lo, hi] : loseRanges)
+				if(pc >= lo && pc <= hi)
+					return true;
+			return false;
+		}();
+		if(pending && lose && mine)
+		{
+			++m_hostRace.count;
+			++m_hostRace.dspPcs[m_dsp.getPC().toWord()];
+			if(m_hostPc)
+				++m_hostRace.ucPcs[m_hostPc()];
+			return;
+		}
+		const auto busyPc = m_dsp.getPC().toWord();
+		const auto from = m_dsp.getCycles();
 		const auto stop = m_dsp.getCycles() + g_waitClamp;
 		while(m_dsp.hasPendingExternalInterrupts() && m_booted && !m_jitDead && m_dsp.getCycles() < stop)
 			runUntil(m_dsp.getCycles() + 16);
+		if(pending)
+		{
+			const auto wait = m_dsp.getCycles() - from;
+			++m_hostRace.count;
+			m_hostRace.sumWait += wait;
+			m_hostRace.maxWait = std::max(m_hostRace.maxWait, wait);
+			++m_hostRace.dspPcs[busyPc];
+			if(m_hostPc)
+				++m_hostRace.ucPcs[m_hostPc()];
+		}
 		if(m_dsp.hasPendingExternalInterrupts())
 			return;	// the DSP does not service them (stopped): better to lose the command than hang
 		hdi08().injectHostCommand(_vector);

@@ -21,6 +21,7 @@
 
 #include "model/ModuleDescriptions.h"
 #include "protocol/NewModuleMessage.h"
+#include "protocol/DeleteModuleMessage.h"
 #include "model/Patch.h"
 #include "model/PatchSerializer.h"
 #include "model/PchFileIO.h"
@@ -62,13 +63,56 @@ static void takeTx(g1::Microcontroller& _mc, std::vector<uint8_t>& _out)
 
 namespace
 {
+	// A module description's type as it goes to the synth: NME 0.29's wireType() where there is one.
+	template<typename D> auto wireTypeOf(const D& _d, int) -> decltype(_d.wireType()) { return _d.wireType(); }
+	template<typename D> int wireTypeOf(const D& _d, long) { return _d.index; }
+
 	constexpr uint64_t g_ms = g1::g_ucClock / 1000;
 	constexpr int32_t g_silence = 0x155;	// DSP 3's X:$5F: what comes out with no signal
 
 	// G1_WATCH_PC=addr (hex): each time the 68k reaches that address, its registers and the top of
 	// its stack (the routine's arguments, when it is a routine's first instruction), the first 8 times.
+	// G1_WATCH_PC may also be a comma-separated list: then every hit of any of them prints one
+	// line with the G1's time in ms (up to G1_WATCH_MAX hits per address, default 64), to see in
+	// which order routines run.
 	void watchPc(g1::Microcontroller& _mc)
 	{
+		static std::vector<uint32_t> list;
+		static std::vector<int> listHits;
+		static bool parsed = false;
+		static int maxHits = 64;
+		if(!parsed)
+		{
+			parsed = true;
+			const char* w = std::getenv("G1_WATCH_PC");
+			if(w && std::strchr(w, ','))
+			{
+				for(const char* c = w; *c; )
+				{
+					char* e = nullptr;
+					list.push_back(static_cast<uint32_t>(std::strtoul(c, &e, 16)));
+					c = (*e == ',') ? e + 1 : e;
+				}
+				listHits.assign(list.size(), 0);
+				if(const char* m = std::getenv("G1_WATCH_MAX"))
+					maxHits = std::atoi(m);
+			}
+		}
+		if(!list.empty())
+		{
+			const uint32_t pc = _mc.getPC();
+			for(size_t i = 0; i < list.size(); ++i)
+			{
+				if(pc != list[i] || listHits[i] >= maxHits)
+					continue;
+				++listHits[i];
+				std::printf("  [trace %10.3f ms] $%06x #%d sr=%04x ret=%04x%04x args: %04x%04x %04x%04x %04x%04x\n",
+					static_cast<double>(_mc.ucCycles()) * 1000.0 / static_cast<double>(g1::g_ucClock), pc, listHits[i], static_cast<unsigned>(_mc.getSR()), _mc.read16(_mc.getAReg(7)), _mc.read16(_mc.getAReg(7) + 2),
+					_mc.read16(_mc.getAReg(7) + 4), _mc.read16(_mc.getAReg(7) + 6), _mc.read16(_mc.getAReg(7) + 8),
+					_mc.read16(_mc.getAReg(7) + 10), _mc.read16(_mc.getAReg(7) + 12), _mc.read16(_mc.getAReg(7) + 14));
+			}
+			return;
+		}
 		static const uint32_t at = std::getenv("G1_WATCH_PC") ? static_cast<uint32_t>(std::strtoul(std::getenv("G1_WATCH_PC"), nullptr, 16)) : 0;
 		static int hits = 0;
 		// G1_WATCH_FROM=S: only from S seconds of the G1's time on (boot included)
@@ -161,7 +205,7 @@ int main(int argc, char** argv)
 {
 	if(argc < 3)
 	{
-		std::fprintf(stderr, "usage: g1patchtest ROM patch.pch [--note N|-1] [--note-at S] [--note-off-at S] [--events +S,-S,...] [--param-at S:section:module:param:value] [--add-module-at S:type:index:x:y] [--knob-at S:knob] [--seconds S] [--wav file.wav] [--input-sine Hz] [--input-raw file.f32] [--dump-packets dir] [--bench]\n");
+		std::fprintf(stderr, "usage: g1patchtest ROM patch.pch [--note N|-1] [--note-at S] [--note-off-at S] [--events +S,-S,...] [--param-at S:section:module:param:value] [--add-module-at S:type:index:x:y] [--delete-module-at S:section:module] [--custom-at S:section:module:value] [--knob-at S:knob] [--seconds S] [--wav file.wav] [--input-sine Hz] [--input-raw file.f32] [--dump-packets dir] [--bench]\n");
 		std::fprintf(stderr, "cycle diagnostic: G1_JITBLOCK=1 G1_CYCPROF=0..3 (after the note, with disassembly)\n");
 		return 2;
 	}
@@ -182,6 +226,10 @@ int main(int argc, char** argv)
 	// in, with its default parameters, the message NME sends when one is dropped on the canvas
 	struct AddAt { double at; int type, index, x, y; };
 	std::vector<AddAt> addsAt;
+	// --delete-module-at S:section:module (repeatable): a module deleted S seconds in, the message NME
+	// sends when one is removed from the canvas (its cables go with it)
+	struct DelAt { double at; int section, module; };
+	std::vector<DelAt> delsAt;
 	std::string wavPath;
 	double inputHz = 0;
 	std::vector<float> inputRaw;	// --input-raw: fed from the first captured sample
@@ -214,6 +262,14 @@ int main(int argc, char** argv)
 			if(std::sscanf(argv[i + 1], "%lf:%d:%d:%d:%d", &pa.at, &pa.section, &pa.module, &pa.param, &pa.value) == 5)
 				paramsAt.push_back(pa);
 		}
+		else if(!std::strcmp(argv[i], "--custom-at"))
+		{
+			// --custom-at S:section:module:value: the editor's sub-command $42, one custom value (index 0) of a module
+			ParamAt pa{};
+			pa.param = -1;
+			if(std::sscanf(argv[i + 1], "%lf:%d:%d:%d", &pa.at, &pa.section, &pa.module, &pa.value) == 4)
+				paramsAt.push_back(pa);
+		}
 		else if(!std::strcmp(argv[i], "--knob-at"))
 		{
 			KnobAt ka{};
@@ -225,6 +281,12 @@ int main(int argc, char** argv)
 			AddAt aa{};
 			if(std::sscanf(argv[i + 1], "%lf:%d:%d:%d:%d", &aa.at, &aa.type, &aa.index, &aa.x, &aa.y) == 5)
 				addsAt.push_back(aa);
+		}
+		else if(!std::strcmp(argv[i], "--delete-module-at"))
+		{
+			DelAt da{};
+			if(std::sscanf(argv[i + 1], "%lf:%d:%d", &da.at, &da.section, &da.module) == 3)
+				delsAt.push_back(da);
 		}
 		else if(!std::strcmp(argv[i], "--events"))
 		{
@@ -292,6 +354,148 @@ int main(int argc, char** argv)
 	}
 	if(!osImage)
 		mc.installRomOsInFlash();
+	// G1_FLASH_IN=file: the whole flash (1 MB) as a file has it, e.g. what an earlier run left with
+	// G1_FLASH_OUT, instead of a new one: the OS in it, its banks, and whatever lies past the OS.
+	if(const char* fin = std::getenv("G1_FLASH_IN"))
+	{
+		std::ifstream ff(fin, std::ios::binary);
+		std::vector<uint8_t> image((std::istreambuf_iterator<char>(ff)), std::istreambuf_iterator<char>());
+		if(image.size() != g1::Flash::Size)
+		{
+			std::fprintf(stderr, "G1_FLASH_IN: %s is not a 1 MB flash\n", fin);
+			return 1;
+		}
+		mc.getFlash().data() = image;
+		std::printf("flash from %s\n", fin);
+	}
+	auto writeFlash = [&]
+	{
+		if(std::getenv("G1_R1CHECK"))
+			for(uint32_t d = 0; d < mc.dspCount(); ++d)
+			{
+				const auto& r = mc.getDsp(d).r1Check();
+				std::printf("R1CHECK dsp %u: %llu sample interrupts, %llu came back with r1 changed, %llu of them resuming AT `bra r1`", d,
+					static_cast<unsigned long long>(r.interrupts), static_cast<unsigned long long>(r.changed), static_cast<unsigned long long>(r.atUse));
+				if(r.atUse)
+					std::printf(" (first at p:%04x, %.1f ms of DSP time)", r.firstBadResume, static_cast<double>(r.firstBadCycle) / 82944.0);
+				std::printf("\n");
+				if(r.changed)
+				{
+					std::printf("R1CHECK dsp %u resumed, with r1 changed, at:", d);
+					for(const auto& [pc, c] : r.resumeAtUse) std::printf(" %04x:%llu", pc, static_cast<unsigned long long>(c));
+					std::printf("\n");
+				}
+			}
+		if(std::getenv("G1_HOSTRACE"))
+			for(uint32_t d = 0; d < mc.dspCount(); ++d)
+			{
+				const auto& r = mc.getDsp(d).hostRace();
+				std::printf("HOSTRACE dsp %u: %llu of %llu host commands written while the one before still waited (max %llu DSP cycles, mean %.1f)",
+					d, static_cast<unsigned long long>(r.count), static_cast<unsigned long long>(mc.getDsp(d).hostCommands()),
+					static_cast<unsigned long long>(r.maxWait), r.count ? static_cast<double>(r.sumWait) / static_cast<double>(r.count) : 0.0);
+				std::vector<std::pair<uint64_t, uint32_t>> top;
+				for(const auto& [pc, n] : r.ucPcs) top.emplace_back(n, pc);
+				std::sort(top.rbegin(), top.rend());
+				std::printf("; by 68k pc:");
+				for(size_t k = 0; k < top.size() && k < 4; ++k) std::printf(" %06x x%llu", top[k].second, static_cast<unsigned long long>(top[k].first));
+				top.clear();
+				for(const auto& [pc, n] : r.dspPcs) top.emplace_back(n, pc);
+				std::sort(top.rbegin(), top.rend());
+				std::printf("; DSP busy at:");
+				for(size_t k = 0; k < top.size() && k < 6; ++k) std::printf(" p:%04x x%llu", top[k].second, static_cast<unsigned long long>(top[k].first));
+				std::printf("\n");
+				const auto& w = mc.getDsp(d).hostWordRace();
+				std::printf("HOSTRACE dsp %u words: %llu of %llu written while HRX still held one (max %llu DSP cycles, mean %.1f)", d,
+					static_cast<unsigned long long>(w.count), static_cast<unsigned long long>(mc.getDsp(d).hostWords()), static_cast<unsigned long long>(w.maxWait),
+					w.count ? static_cast<double>(w.sumWait) / static_cast<double>(w.count) : 0.0);
+				top.clear();
+				for(const auto& [pc, n] : w.ucPcs) top.emplace_back(n, pc);
+				std::sort(top.rbegin(), top.rend());
+				std::printf("; by 68k pc:");
+				for(size_t k = 0; k < top.size() && k < 4; ++k) std::printf(" %06x x%llu", top[k].second, static_cast<unsigned long long>(top[k].first));
+				top.clear();
+				for(const auto& [pc, n] : w.dspPcs) top.emplace_back(n, pc);
+				std::sort(top.rbegin(), top.rend());
+				std::printf("; DSP busy at:");
+				for(size_t k = 0; k < top.size() && k < 6; ++k) std::printf(" p:%04x x%llu", top[k].second, static_cast<unsigned long long>(top[k].first));
+				std::printf("\n");
+				if(d + 1 == mc.dspCount())
+					std::printf("HOSTRACE the 68k is at %06x at the end\n", mc.getPC());
+			}
+		if(std::getenv("G1_FLASH_ERASE_MS") || std::getenv("G1_FLASH_CHIP"))
+			std::printf("FLASH: %u sectors erased, %u bytes programmed, %u reads answered with the chip's status, %u of them in $300020-$35FFFF\n",
+				mc.getFlash().erasedSectors(), mc.getFlash().programmedBytes(), mc.getFlash().statusReads(), mc.getFlash().statusReadsOfData());
+		if(const char* fout = std::getenv("G1_FLASH_OUT"))
+		{
+			std::ofstream ff(fout, std::ios::binary);
+			ff.write(reinterpret_cast<const char*>(mc.getFlash().data().data()), static_cast<std::streamsize>(mc.getFlash().data().size()));
+			std::printf("flash written to %s\n", fout);
+		}
+	};
+	// G1_UPDATE_SYX=file: an OS update, as the boot ROM's Update utility takes it. The OS length in the
+	// flash is blanked (a G1 with no OS: the loader runs the utility, as Shift + Store at power-on does),
+	// the file's SysEx messages go into the PC Port one by one, each when the utility has read the one
+	// before, Store is pressed whenever the display asks "Update flash?", and the run ends when the
+	// flash has been still for a while. Prints the display as it changes, the utility's replies, and how
+	// much was erased and programmed. The patch argument is not used.
+	if(const char* syxPath = std::getenv("G1_UPDATE_SYX"))
+	{
+		std::ifstream sf(syxPath, std::ios::binary);
+		const std::vector<uint8_t> syx((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>());
+		auto& image = mc.getFlash().data();
+		std::fill(image.begin() + 8, image.begin() + 12, uint8_t(0xff));
+		std::string shown;
+		std::vector<uint8_t> replies;
+		auto look = [&]
+		{
+			const std::string now = mc.getLcd().line(0, 16) + "|" + mc.getLcd().line(1, 16);
+			if(now.substr(0, 8) != shown.substr(0, 8))	// not every step of a progress count
+				std::printf("  display [%s]  (%u bytes programmed, %u sectors erased)\n", now.c_str(), mc.getFlash().programmedBytes(), mc.getFlash().erasedSectors());
+			shown = now;
+			std::vector<uint8_t> out;
+			takeTx(mc, out);
+			if(!out.empty())
+				std::printf("  reply: %s\n", hex(out, 32).c_str());
+			if(now.find("flash?") != std::string::npos)	// "Update flash? / Store = Yes"
+			{
+				std::printf("  Store pressed\n");
+				mc.setButton(0, 6, true);
+				run(mc, 150 * g_ms);
+				mc.setButton(0, 6, false);
+				run(mc, 150 * g_ms);
+			}
+		};
+		run(mc, 1500 * g_ms);
+		look();
+		size_t count = 0;
+		for(size_t i = 0; i < syx.size(); )
+		{
+			if(syx[i] != 0xf0) { ++i; continue; }
+			const auto end = std::find(syx.begin() + static_cast<long>(i), syx.end(), uint8_t(0xf7));
+			if(end == syx.end())
+				break;
+			mc.getPcPort().receive(std::vector<uint8_t>(syx.begin() + static_cast<long>(i), end + 1));
+			i = static_cast<size_t>(end - syx.begin()) + 1;
+			++count;
+			for(int t = 0; t < 2000 && mc.getPcPort().hasRx(); ++t)
+				run(mc, g_ms);
+			run(mc, 3 * g_ms);
+			look();
+		}
+		std::printf("  %zu messages sent\n", count);
+		uint32_t last = mc.getFlash().programmedBytes() + 1;
+		for(int still = 0, t = 0; still < 6 && t < 600; ++t)
+		{
+			run(mc, 500 * g_ms);
+			look();
+			still = mc.getFlash().programmedBytes() == last ? still + 1 : 0;
+			last = mc.getFlash().programmedBytes();
+		}
+		std::printf("UPDATE: %u bytes programmed, %u sectors erased, OS length in the flash %02x%02x%02x%02x, display [%s]\n",
+			mc.getFlash().programmedBytes(), mc.getFlash().erasedSectors(), image[8], image[9], image[10], image[11], shown.c_str());
+		writeFlash();
+		return 0;
+	}
 
 	// Output: one sample per DSP 3 block (4 channels).
 	std::vector<std::array<int32_t, 4>> blocks;
@@ -327,9 +531,118 @@ int main(int argc, char** argv)
 			_r = x;
 		});
 
+	// G1_RAMNOISE=seed: the CPU's RAM ($100000-$1FFFFF) filled with noise before the boot. A real G1's
+	// RAM holds whatever it had at power-on; the emulator's starts at zero, which hides code that
+	// reads RAM the OS never wrote (G1-Mods' Note Out hung a real G1 that way).
+	if(const char* rn = std::getenv("G1_RAMNOISE"))
+	{
+		uint32_t s = static_cast<uint32_t>(std::atoi(rn)) * 2654435761u + 0x9e3779b9u;
+		for(uint32_t a = 0x100000; a < 0x200000; ++a)
+		{
+			s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+			mc.pokeRam(a, static_cast<uint8_t>(s >> 24));
+		}
+		std::printf("RAM filled with noise, seed %s\n", rn);
+	}
+
+	if(std::getenv("G1_PCCOVER"))
+		mc.m_pcFirst.assign(0x80000, 0);
+	// G1_RAMLOAD=file: the CPU's RAM filled from a G1_RAMDUMP of an earlier run before the boot: a
+	// warm start, as a real G1 switched off and on quickly, whose RAM still holds the last session
+	// (values that look valid to code that reads RAM before writing it, which noise seldom gives).
+	if(const char* rl = std::getenv("G1_RAMLOAD"))
+	{
+		std::ifstream in(rl, std::ios::binary);
+		uint32_t n = 0;
+		for(uint32_t a = 0x100000; a < 0x200000; ++a, ++n)
+		{
+			const int c = in.get();
+			if(c == EOF)
+				break;
+			mc.pokeRam(a, static_cast<uint8_t>(c));
+		}
+		std::printf("RAM loaded from %s, %u bytes\n", rl, n);
+	}
+
 	// Boot and handshake.
 	// G1_BOOTMS: longer for a first boot of an OS that formats its patch storage (INIT FLASH).
-	run(mc, static_cast<uint64_t>(std::getenv("G1_BOOTMS") ? std::atoi(std::getenv("G1_BOOTMS")) : (osImage ? 6000 : 1500)) * g_ms);
+	const uint64_t bootMs = static_cast<uint64_t>(std::getenv("G1_BOOTMS") ? std::atoi(std::getenv("G1_BOOTMS")) : (osImage ? 6000 : 1500));
+	// G1_BOOTMIDI=hh:ms[:phase] (local): the byte hh into MIDI IN every ms milliseconds during the boot,
+	// the first at phase ms (default ms), as a keyboard or interface sending active sensing ($fe) or
+	// clock ($f8) to a G1 that is starting.
+	double bootMidiNext = 1e30, bootMidiPeriod = 0;
+	uint8_t bootMidiByte = 0;
+	if(const char* bm = std::getenv("G1_BOOTMIDI"))
+	{
+		unsigned b = 0;
+		double per = 0, ph = -1;
+		if(std::sscanf(bm, "%x:%lf:%lf", &b, &per, &ph) >= 2 && per > 0)
+		{
+			bootMidiByte = static_cast<uint8_t>(b);
+			bootMidiPeriod = per;
+			bootMidiNext = ph >= 0 ? ph : per;
+		}
+	}
+	double bootNow = 0;
+	auto runBoot = [&](const double _ms)
+	{
+		const double end = bootNow + _ms;
+		while(bootMidiNext < end)
+		{
+			if(bootMidiNext > bootNow)
+				run(mc, static_cast<uint64_t>((bootMidiNext - bootNow) * g_ms));
+			bootNow = bootMidiNext;
+			mc.getSci().write({bootMidiByte});
+			bootMidiNext += bootMidiPeriod;
+		}
+		if(end > bootNow)
+			run(mc, static_cast<uint64_t>((end - bootNow) * g_ms));
+		bootNow = end;
+	};
+	if(const char* bl = std::getenv("G1_BOOTLOG"))
+	{
+		// G1_BOOTLOG=ms (local): the boot in steps of that many ms; the display and the four LED rows
+		// (active low) are printed whenever they are not what they were a step before.
+		const uint64_t step = static_cast<uint64_t>(std::max(1, std::atoi(bl)));
+		std::string last;
+		for(uint64_t t = 0; t < bootMs; t += step)
+		{
+			runBoot(static_cast<double>(step));
+			char b[128];
+			std::snprintf(b, sizeof(b), "[%s|%s] LEDs %02x %02x %02x %02x", mc.getLcd().line(0, 16).c_str(), mc.getLcd().line(1, 16).c_str(),
+				mc.ledRow(0), mc.ledRow(1), mc.ledRow(2), mc.ledRow(3));
+			if(last != b)
+			{
+				std::printf("BOOT %5llu ms  %s\n", static_cast<unsigned long long>(t + step), b);
+				last = b;
+			}
+		}
+	}
+	else if(const char* br = std::getenv("G1_BOOTREADY"))
+	{
+		// G1_BOOTREADY=ms (local): G1_BOOTMS is the longest the boot may take, not how long it is waited for.
+		// The handshake is asked every 100 ms from 300 ms on, as an editor looking for a synth does (one
+		// question at a time: what the OS has not read is dropped first), and the boot ends that many ms
+		// after the first answer. A packed OS with many modules answers after 3 s or more, a plain one
+		// after 1: one fixed wait for all of them is mostly waiting.
+		const std::vector<uint8_t> ask = {0xf0, 0x33, 0x00, 0x06, 0x00, 0x03, 0x03, 0xf7};
+		const std::vector<uint8_t> iam = {0xf0, 0x33, 0x00, 0x06, 0x01};
+		bool up = false;
+		runBoot(300);
+		while(!up && bootNow + 100 <= static_cast<double>(bootMs))
+		{
+			mc.getPcPort().dropRx();
+			mc.getPcPort().receive(ask);
+			runBoot(100);
+			std::vector<uint8_t> got;
+			takeTx(mc, got);
+			up = std::search(got.begin(), got.end(), iam.begin(), iam.end()) != got.end();
+		}
+		std::printf("BOOTREADY: %s %.0f ms\n", up ? "the OS answered the handshake at" : "no answer by", bootNow);
+		runBoot(static_cast<double>(std::max(0, std::atoi(br))));
+	}
+	else
+		runBoot(static_cast<double>(bootMs));
 	std::vector<uint8_t> boot;
 	takeTx(mc, boot);
 	const auto hello = transact(mc, {0xf0, 0x33, 0x00, 0x06, 0x00, 0x03, 0x03, 0xf7}, 1000);
@@ -403,7 +716,7 @@ int main(int argc, char** argv)
 		abortAfter = static_cast<size_t>(std::atoi(aa));
 
 	// Upload, like NME: a packet, its reply, the next one.
-	auto upload = [&](const std::vector<UploadPacketizer::Packet>& packets) -> int
+	auto upload = [&](const std::vector<UploadPacketizer::Packet>& packets, const int slot = 0) -> int
 	{
 	int pid = -1;
 	std::vector<uint8_t> carry;
@@ -414,7 +727,7 @@ int main(int argc, char** argv)
 	{
 		if(abortAfter > 0 && i == abortAfter)
 			break;	// G1_ABORT_AFTER: an upload cut short, the last flag never sent
-		const auto msg = UploadPacketizer::frame(packets[i], i == 0, i + 1 == packets.size(), 0);
+		const auto msg = UploadPacketizer::frame(packets[i], i == 0, i + 1 == packets.size(), slot);
 		// --dump-packets: the exact SysEx NME would send, one file per packet, to replay it over
 		// a real MIDI port against g1run (docs/upload-timeouts.md).
 		if(!dumpDir.empty())
@@ -463,22 +776,88 @@ int main(int argc, char** argv)
 
 	// G1_BEFORE="a.pch|b.pch": patches uploaded to the same slot first, one after the other with
 	// G1_BEFORE_MS of emulated time between them (default 500), as a session in NME does.
+	// (local) "a.pch@1": to slot B instead (0-3 = A-D).
 	if(const char* before = std::getenv("G1_BEFORE"))
 	{
 		const auto gapMs = static_cast<uint64_t>(std::getenv("G1_BEFORE_MS") ? std::atoi(std::getenv("G1_BEFORE_MS")) : 500);
 		for(const auto& path : juce::StringArray::fromTokens(before, "|", ""))
 		{
-			auto p = io.readFile(juce::File(juce::File::getCurrentWorkingDirectory().getChildFile(path)));
-			if(!p) { std::fprintf(stderr, "cannot read the patch %s\n", path.toRawUTF8()); return 1; }
+			const int at = path.lastIndexOfChar('@');
+			const int bslot = at > 0 ? path.substring(at + 1).getIntValue() & 3 : 0;
+			const auto file = at > 0 ? path.substring(0, at) : path;
+			auto p = io.readFile(juce::File(juce::File::getCurrentWorkingDirectory().getChildFile(file)));
+			if(!p) { std::fprintf(stderr, "cannot read the patch %s\n", file.toRawUTF8()); return 1; }
 			const auto pp = UploadPacketizer::cut(serializer.serializeForUpload(*p));
-			const int bp = upload(pp);
-			std::printf("before: \"%s\" in %zu packets; pid=%d\n", p->getName().toRawUTF8(), pp.size(), bp);
+			const int bp = upload(pp, bslot);
+			std::printf("before: \"%s\" in %zu packets to slot %c; pid=%d\n", p->getName().toRawUTF8(), pp.size(), 'A' + bslot, bp);
 			run(mc, gapMs * g_ms);
 			std::vector<uint8_t> drop;
 			takeTx(mc, drop);
 		}
 	}
-	int pid = upload(packets);
+	// G1_REPLAY=file: a recorded PC Port stream (the app's pcport-in.bin, or a cut of it) sent
+	// message by message before the upload. A message waits for its reply for G1_REPLAY_MS
+	// (default 100) and a patch packet for its ACK. G1_REPLAY_ONLY=1 leaves out the patch file's
+	// own upload, so what is measured afterwards is the slot as the stream left it.
+	int replayPid = -1;
+	if(const char* rp = std::getenv("G1_REPLAY"))
+	{
+		std::ifstream f(rp, std::ios::binary);
+		const std::vector<uint8_t> all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+		const uint32_t gap = std::getenv("G1_REPLAY_MS") ? static_cast<uint32_t>(std::atoi(std::getenv("G1_REPLAY_MS"))) : 100;
+		auto hasAck = [&](const std::vector<uint8_t>& _r)
+		{
+			bool ack = false;
+			for(size_t k = 0; k + 6 < _r.size(); ++k)
+				if(_r[k] == 0xf0 && _r[k + 1] == 0x33 && (_r[k + 2] >> 2) == 0x16 && (_r[k + 5] == 0x36 || _r[k + 5] == 0x7f))
+				{
+					ack = true;
+					if(_r[k + 5] == 0x36)
+						replayPid = _r[k + 6];
+				}
+			return ack;
+		};
+		size_t count = 0, packetsSent = 0, unanswered = 0;
+		for(size_t a = 0; a < all.size();)
+		{
+			while(a < all.size() && all[a] != 0xf0) ++a;
+			size_t e = a;
+			while(e < all.size() && all[e] != 0xf7) ++e;
+			if(e >= all.size()) break;
+			const std::vector<uint8_t> msg(all.begin() + static_cast<std::ptrdiff_t>(a), all.begin() + static_cast<std::ptrdiff_t>(e) + 1);
+			a = e + 1;
+			++count;
+			const bool packet = msg.size() > 3 && ((msg[2] >> 2) & 0x1f) >= 0x1c;
+			const auto before = mc.ucCycles();
+			auto reply = transact(mc, msg, gap);
+			if(packet)
+			{
+				++packetsSent;
+				for(uint32_t t = 0; !hasAck(reply) && t < 3000; ++t)
+				{
+					run(mc, g_ms);
+					std::vector<uint8_t> more;
+					takeTx(mc, more);
+					reply.insert(reply.end(), more.begin(), more.end());
+				}
+				if(!hasAck(reply))
+				{
+					++unanswered;
+					std::printf("  replay message %zu (a patch packet): NO ACK\n", count);
+				}
+				run(mc, 20 * g_ms);
+			}
+			else
+				hasAck(reply);
+			if(std::getenv("G1_VERBOSE"))
+				std::printf("  replay %zu (%llu ms): %s -> %s\n", count, static_cast<unsigned long long>((mc.ucCycles() - before) / g_ms), hex(msg, 14).c_str(), hex(reply, 16).c_str());
+		}
+		run(mc, 500 * g_ms);
+		std::vector<uint8_t> drop;
+		takeTx(mc, drop);
+		std::printf("replayed %zu messages (%zu patch packets, %zu without an ACK); pid=%d\n", count, packetsSent, unanswered, replayPid);
+	}
+	int pid = std::getenv("G1_REPLAY_ONLY") ? replayPid : upload(packets);
 	if(abortAfter > 0)
 	{
 		const auto settingsRequest = withChecksum({0xf0, 0x33, 0x5c, 0x06, 0x44, 0x02, 0x06, 0x08, 0x04});
@@ -611,7 +990,10 @@ int main(int argc, char** argv)
 		};
 		const std::vector<std::vector<uint8_t>> requests = {
 			{0x20, 0x28}, {0x4b, 0x01}, {0x4b, 0x00}, {0x53, 0x01}, {0x53, 0x00}, {0x4c, 0x01}, {0x4c, 0x00},
-			{0x66}, {0x63}, {0x61}, {0x4e, 0x01}, {0x4e, 0x00}, {0x68}};
+			{0x66}, {0x63}, {0x61}, {0x4e, 0x01}, {0x4e, 0x00}, {0x68},
+			// (not among an editor's 13: $4F, the custom values, poly and common; the OS answers it with a
+			// CustomDump. A frame's subtype is one of them.)
+			{0x4f, 0x01}, {0x4f, 0x00}};
 		auto fetch = [&](const int _pid)
 		{
 			std::vector<std::vector<uint8_t>> fetched;
@@ -668,7 +1050,9 @@ int main(int argc, char** argv)
 		for(size_t i = 0; i < fetched.size(); ++i)
 		{
 			const auto& f = fetched[i];
-			std::printf("  got  type %3d %4zu bytes: %s\n", f.empty() ? -1 : f[0], f.size(), hex(f, 24).c_str());
+			// (G1_FETCHHEX=n: n bytes of each reply and not 24: a reply may hold a second section, the
+			// CustomDump after the NameDump)
+			std::printf("  got  type %3d %4zu bytes: %s\n", f.empty() ? -1 : f[0], f.size(), hex(f, std::getenv("G1_FETCHHEX") ? static_cast<size_t>(std::atoi(std::getenv("G1_FETCHHEX"))) : 24).c_str());
 		}
 		for(size_t i = 0; i < sent.size(); ++i)
 		{
@@ -692,8 +1076,8 @@ int main(int argc, char** argv)
 			up.emplace_back(h.begin(), h.begin() + 11);	// Header (33)
 			for(const size_t i : {size_t(1), size_t(2), size_t(12), size_t(3), size_t(4), size_t(5), size_t(6), size_t(7), size_t(8), size_t(9)})
 				up.push_back(fetched[i]);
-			up.push_back({91, 0x80});	// CustomDump poly, empty
-			up.push_back({91, 0x00});	// CustomDump common, empty
+			up.push_back(fetched[13]);	// CustomDump poly, as fetched ($4F)
+			up.push_back(fetched[14]);	// CustomDump common
 			up.push_back(fetched[10]);
 			up.push_back(fetched[11]);
 			for(const auto& u : up)
@@ -811,6 +1195,52 @@ int main(int argc, char** argv)
 		if(_step.startsWithChar('d'))
 		{
 			mc.turnDial(_step.substring(1).getIntValue());
+			return true;
+		}
+		if(_step.startsWithChar('w'))	// "w2000": nothing for 2000 ms (a store that takes its time)
+		{
+			run(mc, static_cast<uint64_t>(_step.substring(1).getIntValue()) * g_ms);
+			return true;
+		}
+		// The editor between the presses, as --custom-at and --param-at send it during the note:
+		// "c1:5:2" custom value 0 of module 5 in section 1 to 2 (a frame's variant), "p1:3:0:64"
+		// parameter 0 of module 3 to 64. What a store leaves behind meets a live change this way.
+		if(_step.startsWithChar('c') || _step.startsWithChar('p'))
+		{
+			const auto f = juce::StringArray::fromTokens(_step.substring(1), ":", "");
+			auto b = [&](const int _i) { return static_cast<uint8_t>(f[_i].getIntValue()); };
+			if(_step.startsWithChar('c') && f.size() == 3)
+				mc.getPcPort().receive(withChecksum({0xf0, 0x33, 0x5c, 0x06, static_cast<uint8_t>(pid), 0x42, b(0), b(1), 1, b(2)}));
+			else if(_step.startsWithChar('p') && f.size() == 4)
+				mc.getPcPort().receive(withChecksum({0xf0, 0x33, 0x4c, 0x06, static_cast<uint8_t>(pid), 0x40, b(0), b(1), b(2), b(3)}));
+			else
+				std::printf("PREPRESS: step '%s' not understood\n", _step.toRawUTF8());
+			return true;
+		}
+		// "e5c:34010f020f": any editor message on the PC Port, f0 33 <cc> 06 <the patch's id> <bytes> <sum> f7
+		// (here a ModuleMove of module 15 in section 1 to (2,15)), as NME's log has them.
+		if(_step.startsWithChar('e'))
+		{
+			const auto f = juce::StringArray::fromTokens(_step.substring(1), ":", "");
+			if(f.size() == 2)
+			{
+				std::vector<uint8_t> msg = {0xf0, 0x33, static_cast<uint8_t>(f[0].getHexValue32()), 0x06, static_cast<uint8_t>(pid)};
+				for(int k = 0; k + 1 < f[1].length(); k += 2)
+					msg.push_back(static_cast<uint8_t>(f[1].substring(k, k + 2).getHexValue32()));
+				mc.getPcPort().receive(withChecksum(msg));
+			}
+			else
+				std::printf("PREPRESS: step '%s' not understood\n", _step.toRawUTF8());
+			return true;
+		}
+		// "mb04a64": those bytes (hex) into MIDI IN, a controller or a note while something else goes on.
+		if(_step.startsWithChar('m'))
+		{
+			std::vector<uint8_t> bytes;
+			const auto hex = _step.substring(1);
+			for(int k = 0; k + 1 < hex.length(); k += 2)
+				bytes.push_back(static_cast<uint8_t>(hex.substring(k, k + 2).getHexValue32()));
+			mc.getSci().write(bytes);
 			return true;
 		}
 		return false;
@@ -1052,7 +1482,7 @@ int main(int argc, char** argv)
 			t += tickMs;
 		}
 	}
-	else if(noteLater || !paramsAt.empty() || !addsAt.empty() || !knobsAt.empty())
+	else if(noteLater || !paramsAt.empty() || !addsAt.empty() || !knobsAt.empty() || !delsAt.empty())
 	{
 		// Each event at its time, in whole milliseconds like the rest of the bench: the note's
 		// presses and releases (when it plays later) and the parameter changes.
@@ -1067,6 +1497,8 @@ int main(int argc, char** argv)
 			timeline.push_back({addsAt[k].at, 2, k});
 		for(size_t k = 0; k < knobsAt.size(); ++k)
 			timeline.push_back({knobsAt[k].at, 3, k});
+		for(size_t k = 0; k < delsAt.size(); ++k)
+			timeline.push_back({delsAt[k].at, 4, k});
 		std::stable_sort(timeline.begin(), timeline.end(), [](const Ev& _a, const Ev& _b) { return _a.at < _b.at; });
 		uint64_t nowMs = 0;
 		for(const auto& ev : timeline)
@@ -1075,6 +1507,8 @@ int main(int argc, char** argv)
 			if(atMs > nowMs)
 				run(mc, (atMs - nowMs) * g_ms);
 			nowMs = std::max(nowMs, atMs);
+			if(std::getenv("G1_HPTRACE") && !std::getenv("G1_HPTRACE_BOOT"))
+				mc.hostTrace().clear();	// G1_HPTRACE: keep the host-port accesses from the first event on
 			if(ev.kind == 0)
 				mc.getPcPort().receive(withChecksum({0xf0, 0x33, 0x5c, 0x06, static_cast<uint8_t>(pid), 0x56, static_cast<uint8_t>(events[ev.i].second ? 0 : 1), static_cast<uint8_t>(note)}));
 			else if(ev.kind == 3)
@@ -1088,25 +1522,44 @@ int main(int argc, char** argv)
 				nowMs += 6 * 64;
 				std::printf("knob %d swept at %.2f s\n", knobsAt[ev.i].knob, knobsAt[ev.i].at);
 			}
+			else if(ev.kind == 4)
+			{
+				const auto& da = delsAt[ev.i];
+				const DeleteModuleMessage msg(pid, da.section, da.module);
+				mc.getPcPort().receive(msg.toSysEx(0));
+				std::printf("deleted module %d of section %d at %.2f s\n", da.module, da.section, da.at);
+			}
 			else if(ev.kind == 2)
 			{
 				const auto& aa = addsAt[ev.i];
-				std::vector<int> defaults;
+				// As NME's PatchSynchronizer sends it: the parameters and the custom values at their
+				// defaults, and the type that goes to the synth (a frame's variant, NME 0.29's
+				// escape frames: its frame's type, the subtype among the custom values).
+				std::vector<int> defaults, customs;
 				std::string name = "Added";
+				int wireType = aa.type;
 				if(const auto* d = descs.getModuleByIndex(aa.type))
 				{
 					name = d->name.toStdString();
+					wireType = wireTypeOf(*d, 0);
 					for(const auto& p : d->parameters)
+					{
 						if(p.paramClass == "parameter")
 							defaults.push_back(p.defaultValue);
+						if(p.paramClass == "custom")
+							customs.push_back(p.defaultValue);
+					}
 				}
-				const NewModuleMessageProto msg(pid, aa.type, 1, aa.index, aa.x, aa.y, name, defaults);
+				const NewModuleMessageProto msg(pid, wireType, 1, aa.index, aa.x, aa.y, name, defaults, customs);
 				mc.getPcPort().receive(msg.toSysEx(0));
 				std::printf("added module %d (type %d, %zu parameters) at %.2f s\n", aa.index, aa.type, defaults.size(), aa.at);
 			}
 			else
 			{
 				const auto& pa = paramsAt[ev.i];
+				if(pa.param < 0)
+					mc.getPcPort().receive(withChecksum({0xf0, 0x33, 0x5c, 0x06, static_cast<uint8_t>(pid), 0x42, static_cast<uint8_t>(pa.section), static_cast<uint8_t>(pa.module), 1, static_cast<uint8_t>(pa.value)}));
+				else
 				mc.getPcPort().receive(withChecksum({0xf0, 0x33, 0x4c, 0x06, static_cast<uint8_t>(pid), 0x40, static_cast<uint8_t>(pa.section), static_cast<uint8_t>(pa.module), static_cast<uint8_t>(pa.param), static_cast<uint8_t>(pa.value)}));
 			}
 		}
@@ -1372,6 +1825,26 @@ int main(int argc, char** argv)
 		std::printf("\n");
 	}
 
+	// G1_PCCOVER=file: each instruction in RAM that ran, with the ms of its first run (text, one per line).
+	if(const char* pf = std::getenv("G1_PCCOVER"))
+		if(FILE* f = std::fopen(pf, "w"))
+		{
+			for(uint32_t i = 0; i < mc.m_pcFirst.size(); ++i)
+				if(mc.m_pcFirst[i])
+					std::fprintf(f, "%06x %.1f\n", 0x100000 + 2 * i, static_cast<double>(mc.m_pcFirst[i] - 1) * 1000.0 / 20971520.0);
+			std::fclose(f);
+		}
+	// G1_BUSLOG=1: every access outside RAM, flash and the emulated hardware, and every word access at an
+	// odd address (both an address or bus error on a real 68331, which this core passes through).
+	if(std::getenv("G1_BUSLOG"))
+	{
+		for(const auto& [a, u] : mc.unknownAccesses())
+			std::printf("BUS unknown %06x reads %u writes %u first pc %06x\n", a, u.reads, u.writes, u.firstPc);
+		for(const auto& [a, u] : mc.m_hole)
+			std::printf("BUS hole %06x reads %u writes %u first pc %06x\n", a, u.reads, u.writes, u.firstPc);
+		for(const auto& [a, u] : mc.misalignedAccesses())
+			std::printf("BUS odd %06x reads %u writes %u first pc %06x\n", a, u.reads, u.writes, u.firstPc);
+	}
 	// G1_RAMDUMP=file: the CPU's RAM ($100000-$1FFFFF) at the end, raw, like g1boot's.
 	if(const char* rd = std::getenv("G1_RAMDUMP"))
 		if(FILE* f = std::fopen(rd, "wb"))
@@ -1384,6 +1857,16 @@ int main(int argc, char** argv)
 			std::fclose(f);
 		}
 
+	// G1_HPTRACE=file: every 68k access to a DSP host port since the first timeline event, with the
+	// 68k PC: "w|r dsp reg value pc" (reg 1 = CVR, 5..7 = TXH/TXM/TXL, 2 = ISR; a CVR $bf sets the
+	// DSP address from the TX word, $b5 writes the TX word to X there).
+	if(const char* hp = std::getenv("G1_HPTRACE"))
+		if(FILE* fp = std::fopen(hp, "w"))
+		{
+			for(const auto& a : mc.hostTrace())
+				std::fprintf(fp, "%c %u %u %06x %06x %.3f\n", a.write ? 'w' : 'r', (a.addr - g1::g_dspAddress) >> 3, a.addr & 7, a.value, a.pc, static_cast<double>(a.cycle) * 1000.0 / g1::g_ucClock);
+			std::fclose(fp);
+		}
 	// G1_DUMP=dir: P, X and Y memory of each DSP at the end (to disassemble with dspdis).
 	if(const char* dir = std::getenv("G1_DUMP"))
 		for(uint32_t d = 0; d < mc.dspCount(); ++d)
@@ -1414,5 +1897,6 @@ int main(int argc, char** argv)
 			}
 		std::printf("WAV (4 channels, 96 kHz, +36 dB) in %s\n", wavPath.c_str());
 	}
+	writeFlash();
 	return 0;
 }

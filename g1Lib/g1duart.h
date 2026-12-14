@@ -26,6 +26,9 @@ namespace g1
 
 		// What arrives on PC PORT IN (from the editor to the G1).
 		void receive(const std::vector<uint8_t>& _bytes) { m_rx.insert(m_rx.end(), _bytes.begin(), _bytes.end()); }
+		// What was sent and not read yet is forgotten: the real chip keeps three bytes, not a queue, so what an
+		// editor sent to a G1 that was not listening yet is lost (the bench's G1_BOOTREADY asks again).
+		void dropRx() { m_rx.clear(); }
 		bool hasRx() const { return m_rxEnabled && !m_rx.empty(); }
 
 		// What the G1 has sent out on PC PORT OUT.

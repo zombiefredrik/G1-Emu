@@ -5,6 +5,104 @@ its line here, in the same commit** (see `CLAUDE.md`). Each entry says who made 
 and how it was checked; the commit is the one that brings the entry (`git log -- CHANGELOG.md`).
 Older entries cite their commit by hand.
 
+## 2026-12-14
+
+- [Tools] Claude (local change, not committed): `G1_R1CHECK=poison` in `g1patchtest`. Every return
+  from the OS's sample interrupt hands main level r1 = `$a5a5a5`, as if the audio-rate code had
+  changed it in every sample: control-rate code that keeps a value in r1 across two instructions
+  fails at once, whatever instruction uses it (the counter of `G1_R1CHECK=1` only knows `bra r1`,
+  which the fix for the fault removes, so it went green by itself). Checked with G1-Mods'
+  `tools/r1_gate.py` of the work repo: the image that killed a DSP on a real G1 fails 23 of 40 runs
+  (a patch with no sound among them), the fixed image none; Clavia's own modules in 53 module
+  patches run unchanged under it. Without the variable nothing changes.
+- [Tools] Claude (local change, not committed): `G1_R1CHECK=1` and `G1_CYCLE_STRETCH=<percent>` in
+  `g1patchtest`, which made the bench show a fault only a real G1 had shown. The OS's sample
+  interrupt saves x, y, a, b and r2-r5 on its r6 stack and not r1, and Clavia's audio-rate code
+  changes r1 in about half of all samples (243,074 of 479,048 with SimpleOSC on the stock 3.03b).
+  A control-rate module that keeps a value in r1 across two instructions (`move x1,r1` / `bra r1`)
+  is therefore broken whenever a sample interrupt falls between them. **G1-Emu could not show
+  that**: the JIT takes interrupts between blocks only and a block runs up to its branch, and its
+  instructions are cheaper than the chip's (the cycle table is "no interlocks with previous
+  instructions"), so the control chain ends before the next interrupt. `G1_R1CHECK` (with
+  `G1_JITBLOCK=1`, one instruction a block) counts the sample interrupts, those that return with
+  r1 changed, those that resume exactly at a `bra r1`, and prints where the changed ones resumed.
+  `G1_CYCLE_STRETCH` adds that many percent to every instruction's cycles (`fastForward`), a crude
+  stand-in for the chip and nothing more, which moves where in the control chain the interrupt
+  lands. `Dsp::r1CheckStep`, `Dsp::runUntilImpl`. Checked on a G1-Mods image with a control-rate
+  module that uses r1: at 0 % a patch of it with a speech module plays; from 20 % on one interrupt
+  resumes at its `bra r1` about 80 ms after the patch starts and the output is silent from then on,
+  as on the real G1; the same module with no audio module in the patch, and the audio module with
+  no such control module, give 0 at every stretch.
+
+## 2026-12-13
+
+- [Tools] Claude (local change, not committed): `G1_HOSTRACE=1` in `g1patchtest` counts, per DSP,
+  the host commands written while the one before was still pending and the host words written
+  while HRX still held one, with the longest and mean wait in DSP cycles, the 68k PCs that wrote
+  them and the DSP PCs it was busy at; it prints the 68k's PC at the end. `G1_HOSTRACE=lose` drops
+  such a command instead of running the DSP until it takes the first. **The counts say how the
+  emulator serves host commands, not the chip**: the core drains injected interrupts only at its
+  peripheral steps and treats every peripheral interrupt as one priority, where the OS gives the
+  host port level 2, above the sample interrupt's level 1 (IPRP $00033F, IPRC $FF0C00 on DSP 0).
+  `Dsp::hostCommand`, `Dsp::hostWord`. Checked on SimpleOSC, KnobCV and a heavy patch: counts
+  printed, and with `lose` the 68k stays in the OS's read routine waiting for an answer.
+  `G1_HOSTRACE=lose:<lo>-<hi>[,…]` loses only the commands written from those 68k PCs, so one
+  routine can be made to lose them while the rest keep working. Note what a PC can and cannot
+  separate: every caller that reads an X or P word through the OS's own routines writes CVR from
+  inside them ($10C34E, $10C3FC in the 3.03b), so a range only tells routines apart when the caller
+  writes CVR itself. Checked: `lose:10c34e-10c440` kills the synth exactly as plain `lose` does,
+  while a range over the package's own code loses nothing and the patch plays on.
+- [Tools] Claude (local change, not committed): `G1_BOOTREADY=ms` ends the boot as soon as the OS
+  answers the editor's handshake (asked every 100 ms from 300 ms on) and then runs `ms` more;
+  `Duart::dropRx()` empties the PC Port's receive queue between the asks. And a fourth
+  `G1_PREPRESS` step, `e<cc>:<hex>`: any editor message, `f0 33 cc 06 pid <hex> checksum f7`.
+  Checked: image 68's gate with `G1_BOOTREADY=500` gives the same results as with a fixed boot.
+- [Tools] Claude (local change, not committed): three more steps for `G1_PREPRESS`, the editor and
+  MIDI IN between the presses: `c<section>:<module>:<value>` sends custom value 0 of a module (a
+  frame's variant, as `--custom-at`), `p<section>:<module>:<param>:<value>` a parameter change (as
+  `--param-at`) and `m<hex bytes>` those bytes into MIDI IN (`mb01440`: controller 20 at 64), so
+  that a live change can follow a store at once, or arrive while the store's erase is waited out.
+  Checked: five stores in one run with a variant and a parameter after each give the outputs of the
+  same changes with no store; a controller assigned in the patch (`[CtrlMapDump]`) moves its
+  parameter (the pitch two octaves up, measured) and a note on and off pass.
+- [Tools] Claude (local change, not committed): the bench's own fills of the RAM before the boot
+  (`G1_RAMNOISE`, `G1_RAMLOAD`) go through `Microcontroller::pokeRam` and not `write8`: what the RAM
+  holds at power-on is no bus cycle. With `G1_HANGCHECK=1` the fill was stopped at once (`HANG 0.000
+  write8 100000 pc 000008`: the RAM's chip selects are not programmed at the reset), and with
+  `G1_UNINIT` it marked every byte as written. Checked (in the pull request's tree, the same change):
+  a G1-Mods image starts under the check with noise 1-3 and with a loaded RAM dump, and `G1_UNINIT_MS`
+  reports with them (165 reads, 164 without).
+- [Tools] Claude (local change, not committed): `G1_REGPOISON=hex`, D0-D7 and A0-A6 start with that
+  value and not with 0 (a real 68331's reset leaves them as they were); `G1_HANGCHECK=1`, the
+  chip selects decoded as the code programs them (CSPAR0/1, CSBARn, CSORn: base, block size,
+  direction, byte lanes), from the reset on: an access none of them answers, a word at an odd
+  address, or the CPU in `bra *` with the interrupts masked (the OS's handler for any unexpected
+  exception) ends the run with `HANG` and exit code 3 (the boot ROM turns the bus monitor off, so
+  a real G1 stops there for good); `G1_SPWORD=pc:offset`, the word at an
+  offset from the stack pointer when the PC is there; `G1_STALE=from-to`, a read of a freed stack
+  byte. Checked: Clavia's boot ROM, its update utility (a whole update, the flash the same as
+  without the check) and the 3.03b run clean from the reset on with every register poisoned; a
+  G1-Mods image whose hook used a whole argument word where the OS defines only its low byte is
+  stopped at `read16 fb0022`, and is clean once it takes the byte; an image that spins on purpose
+  is stopped as the dead loop.
+- [Tools] Claude (local change, not committed): `G1_BEFORE` takes `patch.pch@n` to upload to slot
+  A-D (0-3). Checked: four G1-Mods patches in slots A-D, stored with Shift+Store, loaded at the next
+  boot.
+- [Tools] Claude (local change, not committed): `G1_UNINIT=lo-hi` / `G1_UNINIT_MS=from-to`, a RAM
+  read of a byte nothing has written since power-on (what a quick restart leaves from the session
+  before), by code in a PC range or in a window of the boot, and every 500 ms how much of each 64 KB
+  has been written. Checked on a G1-Mods image: the RAM is not cleared at boot (about half of it is
+  never written by 3 s).
+
+## 2026-12-12
+
+- [Tools] Claude (local change, not committed): `g1patchtest`/`g1mc` probes for a real G1's start
+  hang: `G1_JITTER`/`G1_SEED` (seeded extra wait on host-port accesses, timers counting on),
+  `G1_WILD`, `G1_MINSP`, `G1_ROMREADLOG`, `G1_BOOTMIDI`, `G1_LEDBUFLOG`, `G1_HPTRACE_BOOT` and ms in
+  the host trace, `G1_BUSLOG`, `G1_PCCOVER`. Checked on the 3.03b and G1-Mods images: 440 seeded
+  starts run; with the DSP threads a jitter of 2048 deadlocked once in `joinDsps` (not seen with
+  `G1_THREADS=0`).
+
 ## 2026-10-19
 
 - [Tools] Claude: `g1patchtest`'s `G1_WATCH_PC` takes **`G1_WATCH_FROM=S`**, the G1's seconds
