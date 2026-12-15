@@ -5,6 +5,32 @@ its line here, in the same commit** (see `CLAUDE.md`). Each entry says who made 
 and how it was checked; the commit is the one that brings the entry (`git log -- CHANGELOG.md`).
 Older entries cite their commit by hand.
 
+## 2026-12-15
+
+- [GUI] Claude: **a scope** in the standalone window (the extras drawer's Scope, or Scope in the
+  panel's right-click menu), in a window of its own beside the panel. It shows outputs 1/2 (or 3/4)
+  as the emulator renders them, one point a sample at 96 kHz, less the output offset as the audio
+  gets them, and a **probe**: any word of a DSP's X or Y memory, read at every sample. A module's
+  output is the cable cell it writes (X:$00-$3F of the DSP its voice runs on), and the list beside
+  the scope shows the probed DSP's 64 cells live, bright when they moved in the last second, so the
+  cell of the module being designed is a click away; the address can also be typed. Triggered on a
+  rising crossing of any of the three traces, at mid (between its extremes) or at 0, with hysteresis
+  and to a fraction of a sample, so a periodic wave stands still; the time base is 1, 2, 4 or 8
+  periods or 0.01-20 ms/div; the gain is per group (outputs, probe), a power of two that fits or a
+  fixed one; peak, dBFS and the frequency from the crossings are written on it; Freeze holds it. The
+  reading is `g1Lib/g1probe.h` with a hook in `Dsp`: at each sample clock a DSP whose probe has been
+  asked for copies up to three words into a lock-free ring (one writer, the DSP's thread; one
+  reader, the window, 30 times a second), with the block number, common to all the DSPs, so the
+  probe and the outputs line up sample for sample. A DSP nobody probes pays one atomic load a
+  sample; the window turns its probes off when it closes. The plugin's panel has no Scope button
+  (`PanelHost::canScope`). Checked with `g1probetest` (new, in ctest): with SimpleOSC playing, the
+  probe's outputs equal the block callback's in 2000 of 2000 frames; the same run with the probes on
+  and off gives the same outputs, 0 of 48,000 frames differ (serial and threaded DSPs); walking the
+  cells of all four DSPs finds DSP 0 X:$0D, OscA's cell, at r 1.0000 with output 1, 31 samples
+  ahead; the scope on it triggers at 261.62 Hz; 600 ms of emulation took 392 ms with the probes off
+  and 395 ms with them on. The same with the 3.03b-based OS image of G1-Mods (`G1_BOOTMS=5000`, it
+  boots slower). `G1_SNAPSHOTS` now also opens the scope and saves `10-scope.png`.
+
 ## 2026-12-14
 
 - [Tools] Claude (local change, not committed): `G1_R1CHECK=poison` in `g1patchtest`. Every return
